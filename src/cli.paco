@@ -1,0 +1,704 @@
+module cli;
+
+use stdlib::string;
+use stdlib::env;
+use stdlib::io;
+
+/// An option such as `--release` or `--target <TARGET>`.
+pub struct Flag {
+    name: string,
+    letter: string,
+    value: string,
+    help: string,
+    choices: Vec<string>,
+    repeated: bool,
+
+    /// `--name`, which is there or not.
+    pub fn switch(name: string) -> Flag {
+        new_flag(name, "")
+    }
+
+    /// `--name <VALUE>`, also written `--name=<VALUE>`.
+    pub fn value(name: string, value: string) -> Flag {
+        if value == "" {
+            panic("cli: `--" + name + "` needs a name for its value");
+        }
+        new_flag(name, value)
+    }
+
+    /// Also accepts `-c` for the letter `c`.
+    pub fn short(self, letter: char) -> Flag {
+        let mut flag = self;
+        flag.letter = letter.display();
+        flag
+    }
+
+    pub fn help(self, text: string) -> Flag {
+        let mut flag = self;
+        flag.help = text;
+        flag
+    }
+
+    /// Adds a value to the ones accepted. With no `choice`, any value is.
+    pub fn choice(self, value: string) -> Flag {
+        let mut flag = self;
+        if flag.value == "" {
+            panic("cli: `--" + flag.name + "` takes no value, so it can't have choices");
+        }
+        flag.choices.push(value);
+        flag
+    }
+
+    /// Accepts the option more than once.
+    pub fn repeated(self) -> Flag {
+        let mut flag = self;
+        flag.repeated = true;
+        flag
+    }
+
+    /// `--target <TARGET>`.
+    fn text(&self) -> string {
+        if self.value == "" { "--" + self.name } else { "--" + self.name + " <" + self.value + ">" }
+    }
+}
+
+fn new_flag(name: string, value: string) -> Flag {
+    if name == "" || name.starts_with(&"-") {
+        panic("cli: write the option's name without dashes, not `" + name + "`");
+    }
+    Flag { name: name, letter: "", value: value, help: "", choices: Vec::new(), repeated: false }
+}
+
+#[derive(Copy)]
+enum Count {
+    One,
+    OneOrNone,
+    Many,
+    Trailing,
+}
+
+/// An argument known by its place, such as `<PATH>`.
+pub struct Arg {
+    name: string,
+    help: string,
+    count: Count,
+
+    /// `<NAME>`: an error when it is missing.
+    pub fn required(name: string) -> Arg {
+        Arg { name: name, help: "", count: Count::One }
+    }
+
+    /// `[NAME]`.
+    pub fn optional(name: string) -> Arg {
+        Arg { name: name, help: "", count: Count::OneOrNone }
+    }
+
+    /// `[NAME]...`: every argument left. Nothing can come after it but a
+    /// `trailing` one.
+    pub fn many(name: string) -> Arg {
+        Arg { name: name, help: "", count: Count::Many }
+    }
+
+    /// `[-- <NAME>...]`: everything after `--`, as it was written.
+    pub fn trailing(name: string) -> Arg {
+        Arg { name: name, help: "", count: Count::Trailing }
+    }
+
+    pub fn help(self, text: string) -> Arg {
+        let mut arg = self;
+        arg.help = text;
+        arg
+    }
+
+    fn takes_many(&self) -> bool {
+        match self.count {
+            Count::Many => true,
+            Count::Trailing => true,
+            _ => false,
+        }
+    }
+
+    fn is_trailing(&self) -> bool {
+        match self.count {
+            Count::Trailing => true,
+            _ => false,
+        }
+    }
+
+    fn is_required(&self) -> bool {
+        match self.count {
+            Count::One => true,
+            _ => false,
+        }
+    }
+
+    fn text(&self) -> string {
+        match self.count {
+            Count::One => "<" + self.name + ">",
+            Count::OneOrNone => "[" + self.name + "]",
+            _ => "[" + self.name + "]...",
+        }
+    }
+}
+
+/// A program, or one of its subcommands: what it accepts and what its help
+/// says. Declaring the same name twice, or arguments that can't be told
+/// apart, is a bug in the program and panics.
+pub struct Command {
+    name: string,
+    about: string,
+    version: string,
+    flags: Vec<Flag>,
+    args: Vec<Arg>,
+    commands: Vec<Command>,
+
+    pub fn new(name: string) -> Command {
+        Command {
+            name: name,
+            about: "",
+            version: "",
+            flags: Vec::new(),
+            args: Vec::new(),
+            commands: Vec::new()
+        }
+    }
+
+    pub fn about(self, text: string) -> Command {
+        let mut command = self;
+        command.about = text;
+        command
+    }
+
+    /// Adds `-V` and `--version`, which print the name and this text.
+    pub fn version(self, text: string) -> Command {
+        let mut command = self;
+        command.version = text;
+        command
+    }
+
+    pub fn flag(self, flag: Flag) -> Command {
+        let mut command = self;
+        command.check_new(&flag.name);
+        for other in &command.flags {
+            if flag.letter != "" && flag.letter == other.letter {
+                panic("cli: `-" + flag.letter + "` is declared twice in `" + command.name + "`");
+            }
+        }
+        if flag.name == "help" || flag.letter == "h" {
+            panic("cli: `--help` and `-h` are always there and can't be declared");
+        }
+        command.flags.push(flag);
+        command
+    }
+
+    pub fn arg(self, arg: Arg) -> Command {
+        let mut command = self;
+        command.check_new(&arg.name);
+        match command.args.last() {
+            Some(last) => {
+                if last.is_trailing() || (last.takes_many() && !arg.is_trailing()) {
+                    panic("cli: `" + arg.name + "` can never get a value after " + last.text());
+                }
+                if arg.is_required() && !last.is_required() {
+                    panic("cli: `" + arg.name + "` is required, so it can't come after " + last.text());
+                }
+            }
+            None => {}
+        }
+        if !command.commands.is_empty() {
+            panic("cli: `" + command.name + "` has subcommands, so it can't have arguments");
+        }
+        command.args.push(arg);
+        command
+    }
+
+    /// Adds a subcommand. A command that has any must be given one.
+    pub fn command(self, sub: Command) -> Command {
+        let mut command = self;
+        if !command.args.is_empty() {
+            panic("cli: `" + command.name + "` has arguments, so it can't have subcommands");
+        }
+        for other in &command.commands {
+            if other.name == sub.name {
+                panic("cli: the subcommand `" + sub.name + "` is declared twice");
+            }
+        }
+        command.commands.push(sub);
+        command
+    }
+
+    /// Reads this program's own arguments. For `--help` or `--version` it
+    /// prints the text and ends the program with status 0; for arguments
+    /// that don't fit, it prints the error on stderr and ends with status 2.
+    pub fn parse_env(&self) -> Matches {
+        let mut args = env::args();
+        args.remove(0);
+        match self.parse(&args) {
+            Ok(matches) => matches,
+            Err(stop) => {
+                let code = stop.code;
+                if code == 0 {
+                    print(stop.text);
+                } else {
+                    io::print_err(stop.text);
+                }
+                env::exit(code);
+                panic("cli: the program has ended")
+            }
+        }
+    }
+
+    /// Reads `args`, which don't include the name of the program.
+    pub fn parse(&self, args: &Vec<string>) -> Result<Matches, Stop> {
+        read_command(&self, &self.name, args, 0)
+    }
+
+    /// The text `--help` prints.
+    pub fn help(&self) -> string {
+        help_text(&self, &self.name)
+    }
+
+    fn check_new(&self, name: &string) {
+        for flag in &self.flags {
+            if flag.name == *name {
+                panic("cli: `" + *name + "` is declared twice in `" + self.name + "`");
+            }
+        }
+        for arg in &self.args {
+            if arg.name == *name {
+                panic("cli: `" + *name + "` is declared twice in `" + self.name + "`");
+            }
+        }
+    }
+}
+
+/// Why there are no `Matches`: the arguments asked for a text, or don't fit.
+pub struct Stop {
+    /// What to print: on stdout when `code` is 0, on stderr otherwise.
+    pub text: string,
+    /// 0 for `--help` and `--version`, 2 for an error.
+    pub code: i32,
+}
+
+struct Found {
+    takes_value: bool,
+    values: Vec<string>,
+}
+
+/// What the arguments gave. Options and arguments are looked up by the name
+/// they were declared with; a name that wasn't declared panics.
+pub struct Matches {
+    found: Map<string, Found>,
+    name: string,
+    sub: Vec<Matches>,
+
+    /// Whether the option or argument was given.
+    pub fn has(&self, name: string) -> bool {
+        match self.found.get(&name) {
+            Some(found) => found.values.len() > 0,
+            None => panic(self.undeclared(name)),
+        }
+    }
+
+    /// The value given; the last one when there are several.
+    pub fn value(&self, name: string) -> Option<&string> {
+        self.values(name).last()
+    }
+
+    /// Every value given, in order.
+    pub fn values(&self, name: string) -> &Vec<string> {
+        match self.found.get(&name) {
+            Some(found) => {
+                if !found.takes_value {
+                    panic("cli: `--" + name + "` has no value; ask with `has`");
+                }
+                &found.values
+            }
+            None => panic(self.undeclared(name)),
+        }
+    }
+
+    /// The subcommand that was given, and what its arguments gave.
+    pub fn command(&self) -> Option<(&string, &Matches)> {
+        match self.sub.first() {
+            Some(sub) => Some((&sub.name, sub)),
+            None => None,
+        }
+    }
+
+    fn undeclared(&self, name: string) -> string {
+        "cli: `" + name + "` is not declared in `" + self.name + "`"
+    }
+
+    fn add(&mut self, name: &string, value: string) {
+        match self.found.get_mut(name) {
+            Some(found) => found.values.push(value),
+            None => panic("cli: `" + *name + "` is not declared"),
+        }
+    }
+}
+
+fn no_matches(command: &Command) -> Matches {
+    let mut found: Map<string, Found> = Map::new();
+    for flag in &command.flags {
+        found.insert(flag.name.clone(), Found { takes_value: flag.value != "", values: Vec::new() });
+    }
+    for arg in &command.args {
+        found.insert(arg.name.clone(), Found { takes_value: true, values: Vec::new() });
+    }
+    Matches { found: found, name: command.name.clone(), sub: Vec::new() }
+}
+
+/// Reads `args` from `start` on for `command`, which the user calls `path`.
+fn read_command(command: &Command, path: &string, args: &Vec<string>, start: i64) -> Result<Matches, Stop> {
+    let mut matches = no_matches(command);
+    let mut at = start;
+    let mut place = 0;
+    let mut only_args = false;
+    while at < args.len() {
+        let arg = &args[at];
+        at += 1;
+        if only_args || !arg.starts_with(&"-") || *arg == "-" {
+            if !command.commands.is_empty() {
+                let sub = find_command(command, path, arg)?;
+                matches.sub.push(read_command(sub, &(*path + " " + sub.name), args, at)?);
+                return Ok(matches);
+            }
+            place = add_argument(&mut matches, command, path, place, arg, only_args)?;
+        } else if *arg == "--" {
+            only_args = true;
+            place = trailing_place(command, place);
+        } else if arg.starts_with(&"--") {
+            at = read_long(&mut matches, command, path, args, at)?;
+        } else {
+            at = read_letters(&mut matches, command, path, args, at)?;
+        }
+    }
+    if !command.commands.is_empty() {
+        return Err(Stop { text: help_text(command, path), code: 2 });
+    }
+    check_required(&matches, command, path)?;
+    Ok(matches)
+}
+
+fn find_command(command: &Command, path: &string, name: &string) -> Result<&Command, Stop> {
+    let mut names: Vec<string> = Vec::new();
+    for sub in &command.commands {
+        if sub.name == *name {
+            return Ok(sub);
+        }
+        names.push(sub.name.clone());
+    }
+    let tip = similar_tip(&names, name, "subcommand", "");
+    Err(failure(command, path, "unrecognized subcommand '" + *name + "'" + tip))
+}
+
+/// Gives `value` to the argument at `place`, and says which place is next.
+fn add_argument(
+    matches: &mut Matches,
+    command: &Command,
+    path: &string,
+    place: i64,
+    value: &string,
+    after_dashes: bool,
+) -> Result<i64, Stop> {
+    match command.args.get(place) {
+        Some(arg) => {
+            if after_dashes || !arg.is_trailing() {
+                matches.add(&arg.name, value.clone());
+                return Ok(if arg.takes_many() { place } else { place + 1 });
+            }
+        }
+        None => {}
+    }
+    Err(failure(command, path, "unexpected argument '" + *value + "' found"))
+}
+
+/// Where arguments go after `--`: to the trailing one when there is one.
+fn trailing_place(command: &Command, place: i64) -> i64 {
+    match command.args.last() {
+        Some(arg) => if arg.is_trailing() { command.args.len() - 1 } else { place },
+        None => place,
+    }
+}
+
+/// Reads the `--name` or `--name=value` before `at`, with the value after it
+/// when it needs one, and says where the next argument is.
+fn read_long(
+    matches: &mut Matches,
+    command: &Command,
+    path: &string,
+    args: &Vec<string>,
+    at: i64,
+) -> Result<i64, Stop> {
+    let arg = &args[at - 1];
+    let end = arg.find(&"=").unwrap_or(arg.len());
+    let name = arg.get(2, end).unwrap_or("");
+    let given = if end < arg.len() { arg.get(end + 1, arg.len()) } else { None };
+    if name == "help" {
+        return Err(Stop { text: help_text(command, path), code: 0 });
+    }
+    if name == "version" && command.version != "" {
+        return Err(version_text(command));
+    }
+    for flag in &command.flags {
+        if flag.name == name {
+            return add_flag(matches, command, path, flag, given, args, at);
+        }
+    }
+    let mut names: Vec<string> = Vec::new();
+    names.push("help");
+    for flag in &command.flags {
+        names.push(flag.name.clone());
+    }
+    let tip = similar_tip(&names, &name, "argument", "--");
+    Err(failure(command, path, "unexpected argument '--" + name + "' found" + tip))
+}
+
+/// Reads the `-abc` before `at`: the switches `a` and `b`, then `c`, which
+/// may take the rest of the argument, or the next one, as its value.
+fn read_letters(
+    matches: &mut Matches,
+    command: &Command,
+    path: &string,
+    args: &Vec<string>,
+    at: i64,
+) -> Result<i64, Stop> {
+    let arg = &args[at - 1];
+    let mut pos = 1;
+    for c in arg.chars() {
+        let letter = c.display();
+        // The first character is the dash itself.
+        if pos > 1 || letter != "-" {
+            let flag = find_letter(command, path, &letter)?;
+            pos += letter.len();
+            if flag.value != "" {
+                let rest = arg.get(pos, arg.len()).unwrap_or("");
+                let given = if rest == "" {
+                    None
+                } else if rest.starts_with(&"=") {
+                    rest.get(1, rest.len())
+                } else {
+                    Some(rest)
+                };
+                return add_flag(matches, command, path, flag, given, args, at);
+            }
+            add_flag(matches, command, path, flag, None, args, at)?;
+        }
+    }
+    Ok(at)
+}
+
+fn find_letter(command: &Command, path: &string, letter: &string) -> Result<&Flag, Stop> {
+    for flag in &command.flags {
+        if flag.letter == *letter {
+            return Ok(flag);
+        }
+    }
+    if *letter == "h" {
+        return Err(Stop { text: help_text(command, path), code: 0 });
+    }
+    if *letter == "V" && command.version != "" {
+        return Err(version_text(command));
+    }
+    Err(failure(command, path, "unexpected argument '-" + *letter + "' found"))
+}
+
+fn add_flag(
+    matches: &mut Matches,
+    command: &Command,
+    path: &string,
+    flag: &Flag,
+    given: Option<string>,
+    args: &Vec<string>,
+    at: i64,
+) -> Result<i64, Stop> {
+    if matches.has(flag.name.clone()) && !flag.repeated {
+        return Err(failure(command, path, "the argument '" + flag.text() + "' cannot be used multiple times"));
+    }
+    if flag.value == "" {
+        match given {
+            Some(value) => {
+                let message = "unexpected value '" + value + "' for '" + flag.text() + "' found; it takes none";
+                return Err(failure(command, path, message));
+            }
+            None => matches.add(&flag.name, ""),
+        }
+        return Ok(at);
+    }
+    let mut next = at;
+    let value = match given {
+        Some(value) => value,
+        None => {
+            if at >= args.len() || (args[at].starts_with(&"-") && args[at] != "-") {
+                let message = "a value is required for '" + flag.text() + "' but none was supplied";
+                return Err(failure(command, path, message + choices_line(flag)));
+            }
+            next += 1;
+            args[at].clone()
+        }
+    };
+    if !flag.choices.is_empty() && !flag.choices.contains(&value) {
+        let tip = similar_tip(&flag.choices, &value, "value", "");
+        let message = "invalid value '" + value + "' for '" + flag.text() + "'" + choices_line(flag) + tip;
+        return Err(failure(command, path, message));
+    }
+    matches.add(&flag.name, value);
+    Ok(next)
+}
+
+fn check_required(matches: &Matches, command: &Command, path: &string) -> Result<(), Stop> {
+    let mut missing = "";
+    for arg in &command.args {
+        if arg.is_required() && !matches.has(arg.name.clone()) {
+            missing = missing + "\n  " + arg.text();
+        }
+    }
+    if missing == "" {
+        return Ok(());
+    }
+    Err(failure(command, path, "the following required arguments were not provided:" + missing))
+}
+
+fn failure(command: &Command, path: &string, message: string) -> Stop {
+    let text = "error: " + message + "\n\n" + usage(command, path) + "\n\nFor more information, try '--help'.";
+    Stop { text: text, code: 2 }
+}
+
+fn version_text(command: &Command) -> Stop {
+    Stop { text: command.name + " " + command.version, code: 0 }
+}
+
+fn choices_line(flag: &Flag) -> string {
+    if flag.choices.is_empty() { "" } else { "\n  " + choices_text(flag) }
+}
+
+fn choices_text(flag: &Flag) -> string {
+    let mut out = StringBuf::new();
+    out.push_str("[possible values: ");
+    for i in 0..flag.choices.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(flag.choices[i].clone());
+    }
+    out.push(']');
+    out.to_string()
+}
+
+/// A line that names the one of `names` closest to `name`, or nothing when
+/// none is close.
+fn similar_tip(names: &Vec<string>, name: &string, what: string, dashes: string) -> string {
+    let mut best = "";
+    let mut least = 3;
+    for candidate in names {
+        let edits = distance(candidate, name);
+        if edits < least && edits < candidate.len() {
+            least = edits;
+            best = candidate.clone();
+        }
+    }
+    if best == "" { "" } else { "\n\n  tip: a similar " + what + " exists: '" + dashes + best + "'" }
+}
+
+/// How many bytes to insert, remove or replace to turn `a` into `b`.
+fn distance(a: &string, b: &string) -> i64 {
+    let from = a.as_bytes();
+    let to = b.as_bytes();
+    let mut row: Vec<i64> = Vec::new();
+    for j in 0..to.len() + 1 {
+        row.push(j);
+    }
+    for i in 0..from.len() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for j in 0..to.len() {
+            let replaced = if from[i] == to[j] { diagonal } else { diagonal + 1 };
+            diagonal = row[j + 1];
+            row[j + 1] = smaller(replaced, smaller(row[j], diagonal) + 1);
+        }
+    }
+    row[to.len()]
+}
+
+fn smaller(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+fn usage(command: &Command, path: &string) -> string {
+    let mut out = StringBuf::new();
+    out.push_str("Usage: " + *path);
+    if !command.flags.is_empty() {
+        out.push_str(" [OPTIONS]");
+    }
+    for arg in &command.args {
+        out.push_str(if arg.is_trailing() { " [-- <" + arg.name + ">...]" } else { " " + arg.text() });
+    }
+    if !command.commands.is_empty() {
+        out.push_str(" <COMMAND>");
+    }
+    out.to_string()
+}
+
+fn help_text(command: &Command, path: &string) -> string {
+    let mut out = StringBuf::new();
+    if command.about != "" {
+        out.push_str(command.about + "\n\n");
+    }
+    out.push_str(usage(command, path));
+    let mut commands: Vec<Row> = Vec::new();
+    for sub in &command.commands {
+        commands.push(Row { left: sub.name.clone(), right: sub.about.clone() });
+    }
+    write_rows(&mut out, "Commands", &commands);
+    let mut args: Vec<Row> = Vec::new();
+    for arg in &command.args {
+        args.push(Row { left: arg.text(), right: arg.help.clone() });
+    }
+    write_rows(&mut out, "Arguments", &args);
+    let mut flags: Vec<Row> = Vec::new();
+    for flag in &command.flags {
+        flags.push(flag_row(flag));
+    }
+    flags.push(Row { left: "-h, --help", right: "Print help" });
+    if command.version != "" {
+        flags.push(Row { left: "-V, --version", right: "Print version" });
+    }
+    write_rows(&mut out, "Options", &flags);
+    out.to_string()
+}
+
+fn flag_row(flag: &Flag) -> Row {
+    let letter = if flag.letter == "" { "    " } else { "-" + flag.letter + ", " };
+    let gap = if flag.help == "" || flag.choices.is_empty() { "" } else { " " };
+    let choices = if flag.choices.is_empty() { "" } else { choices_text(flag) };
+    Row { left: letter + flag.text(), right: flag.help + gap + choices }
+}
+
+/// A line of the help: what to type, and what it does.
+struct Row {
+    left: string,
+    right: string,
+}
+
+fn write_rows(out: &mut StringBuf, title: string, rows: &Vec<Row>) {
+    if rows.is_empty() {
+        return;
+    }
+    let mut width = 0;
+    for row in rows {
+        if row.left.len() > width {
+            width = row.left.len();
+        }
+    }
+    out.push_str("\n\n" + title + ":");
+    for row in rows {
+        out.push_str("\n  " + row.left);
+        if row.right != "" {
+            for _ in row.left.len()..width + 2 {
+                out.push(' ');
+            }
+            out.push_str(row.right.clone());
+        }
+    }
+}

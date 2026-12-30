@@ -1,0 +1,151 @@
+use cli;
+use stdlib::string;
+use stdlib::test;
+
+/// The options of `paco build`, with a command that takes `--` beside it.
+fn app() -> cli::Command {
+    let build = cli::Command::new("build")
+        .flag(cli::Flag::switch("release"))
+        .flag(cli::Flag::value("format", "FORMAT").choice("human").choice("json"))
+        .flag(cli::Flag::value("target", "TARGET"))
+        .flag(cli::Flag::value("link", "LINK").help("How to link").choice("static").choice("dynamic"))
+        .flag(cli::Flag::value("search-dir", "SEARCH_DIR").short('L').repeated().help("A library directory"))
+        .arg(cli::Arg::optional("PATH"));
+    let run = cli::Command::new("run")
+        .about("Builds and runs")
+        .flag(cli::Flag::switch("quiet").short('q'))
+        .flag(cli::Flag::switch("watch").short('w'))
+        .flag(cli::Flag::value("jobs", "N").short('j'))
+        .arg(cli::Arg::required("FILE").help("What to run"))
+        .arg(cli::Arg::trailing("ARGS"));
+    let list = cli::Command::new("list").arg(cli::Arg::many("NAMES"));
+    cli::Command::new("paco").about("The compiler").version("1.2.3").command(build).command(run).command(list)
+}
+
+fn words(line: string) -> Vec<string> {
+    if line == "" { Vec::new() } else { line.split(&" ") }
+}
+
+/// What the subcommand in `line` got.
+fn parsed(line: string) -> cli::Matches {
+    match app().parse(&words(line.clone())) {
+        Ok(matches) => matches,
+        Err(stop) => panic(line + ": " + stop.text),
+    }
+}
+
+/// The code and the text of the end that `line` leads to.
+fn stopped(line: string) -> string {
+    match app().parse(&words(line)) {
+        Ok(_) => "no stop",
+        Err(stop) => (stop.code as i64).display() + " " + stop.text,
+    }
+}
+
+fn check_error(line: string, message: string, usage: string) {
+    let expected = "2 error: " + message + "\n\nUsage: " + usage + "\n\nFor more information, try '--help'.";
+    test::assert_eq(stopped(line), expected);
+}
+
+fn joined(values: &Vec<string>) -> string {
+    let mut out = "";
+    for value in values {
+        out = out + *value + ";";
+    }
+    out
+}
+
+#[test]
+fn options_and_arguments_are_read() {
+    let matches = parsed("build --release --target x86 -L a -Lb -L=c --search-dir=d --format=json main.paco");
+    let (name, build) = matches.command().unwrap();
+    test::assert_eq(name.clone(), "build");
+    test::assert_true(build.has("release"));
+    test::assert_eq(build.value("target").unwrap().clone(), "x86");
+    test::assert_eq(joined(build.values("search-dir")), "a;b;c;d;");
+    test::assert_eq(build.value("format").unwrap().clone(), "json");
+    test::assert_eq(build.value("PATH").unwrap().clone(), "main.paco");
+    test::assert_false(build.has("link"));
+    test::assert_true(build.value("link").is_none());
+}
+
+#[test]
+fn letters_can_be_joined() {
+    let matches = parsed("run -qwj4 -");
+    let (_, run) = matches.command().unwrap();
+    test::assert_true(run.has("quiet"));
+    test::assert_true(run.has("watch"));
+    test::assert_eq(run.value("jobs").unwrap().clone(), "4");
+    test::assert_eq(run.value("FILE").unwrap().clone(), "-");
+}
+
+#[test]
+fn what_follows_two_dashes_is_kept() {
+    let matches = parsed("run f -q -- --help -x --");
+    let (_, run) = matches.command().unwrap();
+    test::assert_eq(joined(run.values("ARGS")), "--help;-x;--;");
+    let matches = parsed("list a -- --b");
+    let (_, list) = matches.command().unwrap();
+    test::assert_eq(joined(list.values("NAMES")), "a;--b;");
+}
+
+#[test]
+fn unknown_names_get_a_tip() {
+    check_error("build --lnik x", "unexpected argument '--lnik' found\n\n  tip: a similar argument exists: '--link'", "paco build [OPTIONS] [PATH]");
+    check_error("build --nothing-like-it", "unexpected argument '--nothing-like-it' found", "paco build [OPTIONS] [PATH]");
+    check_error("build -x", "unexpected argument '-x' found", "paco build [OPTIONS] [PATH]");
+    check_error("biuld", "unrecognized subcommand 'biuld'\n\n  tip: a similar subcommand exists: 'build'", "paco <COMMAND>");
+}
+
+#[test]
+fn values_are_checked() {
+    check_error("build --link statc", "invalid value 'statc' for '--link <LINK>'\n  [possible values: static, dynamic]\n\n  tip: a similar value exists: 'static'", "paco build [OPTIONS] [PATH]");
+    check_error("build --link", "a value is required for '--link <LINK>' but none was supplied\n  [possible values: static, dynamic]", "paco build [OPTIONS] [PATH]");
+    check_error("build --target --release", "a value is required for '--target <TARGET>' but none was supplied", "paco build [OPTIONS] [PATH]");
+    check_error("build --release=1", "unexpected value '1' for '--release' found; it takes none", "paco build [OPTIONS] [PATH]");
+    check_error("build --release --release", "the argument '--release' cannot be used multiple times", "paco build [OPTIONS] [PATH]");
+}
+
+#[test]
+fn arguments_are_counted() {
+    check_error("build a b", "unexpected argument 'b' found", "paco build [OPTIONS] [PATH]");
+    check_error("run -q", "the following required arguments were not provided:\n  <FILE>", "paco run [OPTIONS] <FILE> [-- <ARGS>...]");
+    check_error("run a b", "unexpected argument 'b' found", "paco run [OPTIONS] <FILE> [-- <ARGS>...]");
+}
+
+#[test]
+fn help_lists_what_there_is() {
+    let expected = "0 Usage: paco build [OPTIONS] [PATH]\n\nArguments:\n  [PATH]\n\nOptions:\n      --release\n      --format <FORMAT>          [possible values: human, json]\n      --target <TARGET>\n      --link <LINK>              How to link [possible values: static, dynamic]\n  -L, --search-dir <SEARCH_DIR>  A library directory\n  -h, --help                     Print help";
+    test::assert_eq(stopped("build --help"), expected);
+    test::assert_eq(stopped("build --release -h"), expected);
+}
+
+#[test]
+fn a_program_lists_its_subcommands() {
+    let text = "The compiler\n\nUsage: paco <COMMAND>\n\nCommands:\n  build\n  run    Builds and runs\n  list\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version";
+    test::assert_eq(app().help(), text);
+    test::assert_eq(stopped("--help"), "0 " + text);
+    test::assert_eq(stopped(""), "2 " + text);
+    test::assert_eq(stopped("--version"), "0 paco 1.2.3");
+    test::assert_eq(stopped("-V"), "0 paco 1.2.3");
+}
+
+#[test]
+#[should_panic]
+fn asking_for_an_undeclared_name_panics() {
+    let matches = parsed("list");
+    let (_, list) = matches.command().unwrap();
+    list.has("nmaes");
+}
+
+#[test]
+#[should_panic]
+fn declaring_a_name_twice_panics() {
+    cli::Command::new("x").flag(cli::Flag::switch("a")).flag(cli::Flag::switch("a"));
+}
+
+#[test]
+#[should_panic]
+fn an_argument_that_never_gets_a_value_panics() {
+    cli::Command::new("x").arg(cli::Arg::many("A")).arg(cli::Arg::optional("B"));
+}
