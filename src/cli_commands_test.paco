@@ -23,7 +23,10 @@ fn app() -> cli::Command {
 }
 
 fn words(line: string) -> Vec<string> {
-    if line == "" { Vec::new() } else { line.split(&" ") }
+    if line == "" {
+        return Vec::new();
+    }
+    line.split(&" ").map(|word| word.clone()).collect<Vec<string>>()
 }
 
 /// What the subcommand in `line` got.

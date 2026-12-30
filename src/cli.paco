@@ -433,8 +433,8 @@ fn read_long(
 ) -> Result<i64, Stop> {
     let arg = &args[at - 1];
     let end = arg.find(&"=").unwrap_or(arg.len());
-    let name = arg.get(2, end).unwrap_or("");
-    let given = if end < arg.len() { arg.get(end + 1, arg.len()) } else { None };
+    let name = arg.get(2..end).unwrap_or(&"");
+    let given = if end < arg.len() { arg.get(end + 1..arg.len()) } else { None };
     if name == "help" {
         return Err(Stop { text: help_text(command, path), code: 0 });
     }
@@ -451,7 +451,7 @@ fn read_long(
     for flag in &command.flags {
         names.push(flag.name.clone());
     }
-    let tip = similar_tip(&names, &name, "argument", "--");
+    let tip = similar_tip(&names, name, "argument", "--");
     Err(failure(command, path, "unexpected argument '--" + name + "' found" + tip))
 }
 
@@ -473,11 +473,11 @@ fn read_letters(
             let flag = find_letter(command, path, &letter)?;
             pos += letter.len();
             if flag.value != "" {
-                let rest = arg.get(pos, arg.len()).unwrap_or("");
+                let rest = arg.get(pos..arg.len()).unwrap_or(&"");
                 let given = if rest == "" {
                     None
                 } else if rest.starts_with(&"=") {
-                    rest.get(1, rest.len())
+                    rest.get(1..rest.len())
                 } else {
                     Some(rest)
                 };
@@ -509,7 +509,7 @@ fn add_flag(
     command: &Command,
     path: &string,
     flag: &Flag,
-    given: Option<string>,
+    given: Option<&string>,
     args: &Vec<string>,
     at: i64,
 ) -> Result<i64, Stop> {
@@ -528,7 +528,7 @@ fn add_flag(
     }
     let mut next = at;
     let value = match given {
-        Some(value) => value,
+        Some(value) => value.clone(),
         None => {
             if at >= args.len() || (args[at].starts_with(&"-") && args[at] != "-") {
                 let message = "a value is required for '" + flag.text() + "' but none was supplied";
